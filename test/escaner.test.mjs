@@ -145,6 +145,57 @@ ok('desfasada por commits posteriores a la compilación', E.veredicto({ ...base,
 ok('al día si la versión coincide y no hubo commits después', E.veredicto({ ...base, instalada: { version: '0.5.4', existe: true, asarTs: 3000 } }).estado === 'al-dia');
 ok('un commit del mismo minuto que la compilación no la desfasa', E.veredicto({ ...base, git: { ultimo: { ts: 40_000 } }, instalada: { version: '0.5.4', existe: true, asarTs: 10_000 } }).estado === 'al-dia');
 
+console.log('\n5. Las apps de adentro de un monorepo');
+{
+  const R2 = fs.mkdtempSync(path.join(os.tmpdir(), 'atlas-mono-'));
+  const poner = (rel, texto) => { const f = path.join(R2, rel); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, texto); };
+  const json = (rel, o) => poner(rel, JSON.stringify(o));
+  json('Mono/package.json', { name: 'mono', private: true, workspaces: ['packages/*', 'apps/*'], devDependencies: { electron: '40' } });
+  json('Mono/packages/core/package.json', { name: '@mono/core', version: '9.0.0' });
+  json('Mono/apps/Uno/package.json', { name: 'uno', productName: 'Uno', version: '0.6.0', build: { appId: 'x' } });
+  poner('Mono/apps/Uno/dist/Uno.exe', 'a'.repeat(4000));
+  poner('Mono/apps/Uno/datos/x.bin', 'a'.repeat(700));
+  poner('Mono/.gitignore', 'dist/\ndatos/\n');
+  json('Mono/apps/Dos/package.json', { name: 'dos', productName: 'Dos', version: '1.0.0', build: {} });
+  poner('Dos/notas.txt', 'una carpeta suelta con el mismo nombre');
+  poner('Copia/.git', 'gitdir: C:/otro/lado');
+  json('Copia/package.json', { name: 'mono', workspaces: ['apps/*'] });
+  json('Copia/apps/Uno/package.json', { name: 'uno', productName: 'Uno', version: '0.5.0', build: {} });
+
+  const l = await E.listarProyectos([R2]);
+  const de = (n) => l.find((p) => p.nombre === n);
+  ok('cada app del monorepo es un proyecto', !!de('Uno') && !!de('Mono/Dos'), l.map((p) => p.nombre).join());
+  ok('la que repite un nombre dice de dónde es, y la suelta no cambia', !!de('Dos') && de('Dos').monorepo === undefined);
+  ok('una librería no figura aparte', !l.some((p) => /core/.test(p.nombre)));
+  ok('una copia de trabajo de git no repite las apps', l.filter((p) => p.monorepo).length === 2);
+  ok('los ids no se repiten', new Set(l.map((p) => p.id)).size === l.length, l.map((p) => p.id).join());
+  ok('excluir también saca una app de adentro', !(await E.listarProyectos([R2], { excluir: ['uno'] })).some((p) => p.monorepo && /Uno/.test(p.nombre)));
+
+  const exe = path.join(R2, 'Mono/apps/Uno/dist/Uno.exe');
+  const inst = [{ nombre: 'Uno', version: '0.4.3', exe, dir: path.dirname(exe) }, { nombre: 'mono', version: '1.0.0', exe, dir: path.dirname(exe) }];
+  const uno = await E.describir(de('Uno'), inst);
+  ok('la app hereda el Electron de arriba y sale desfasada', uno.tipo === 'electron' && uno.estado === 'desfasada' && uno.motivo === 'version', JSON.stringify(uno.estado));
+  const mono = await E.describir(de('Mono'), inst);
+  ok('el monorepo en sí no se instala', mono.estado === 'no-aplica' && mono.instalada === null, mono.estado);
+
+  if (hayGit) {
+    const g = (...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { cwd: path.join(R2, 'Mono'), windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    g('init', '-q'); g('add', '.'); g('commit', '-qm', 'todo');
+    poner('Mono/packages/core/x.js', '1'); g('add', '.'); g('commit', '-qm', 'solo el nucleo');
+    poner('Mono/packages/core/y.js', 'sin commitear');
+    const gu = await E.leerGit(de('Uno').ruta, de('Uno').monorepo);
+    ok('el último commit es el que tocó a la app', gu?.ultimo?.msg === 'todo', JSON.stringify(gu));
+    ok('y los cambios de otra carpeta no la ensucian', gu?.sucios === 0, String(gu?.sucios));
+    const m = E.medirProyecto(de('Uno').ruta, { repo: de('Uno').monorepo });
+    ok('lo ignorado se decide con el git de arriba', m.local === 700 && m.build === 4000, JSON.stringify(m));
+    const todo = E.medirProyecto(de('Mono').ruta).total;
+    const sin = E.medirProyecto(de('Mono').ruta, { saltar: de('Mono').apps }).total;
+    const apps = de('Mono').apps.reduce((n, r) => n + E.medirProyecto(r, { repo: de('Mono').ruta }).total, 0);
+    ok('las apps no se cuentan dos veces', sin + apps === todo, `${sin} + ${apps} vs ${todo}`);
+  }
+  fs.rmSync(R2, { recursive: true, force: true });
+}
+
 fs.rmSync(RAIZ, { recursive: true, force: true });
 console.log(`\n═══ ${pass} ok · ${fail} fallas ═══`);
 process.exit(fail ? 1 : 0);

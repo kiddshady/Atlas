@@ -6,8 +6,8 @@
    pelado a propósito — nada de acá pide Electron, así que corre en los tests
    y podría correr en un worker sin cambiar una línea.
 
-   Por proyecto (cada subcarpeta directa de una raíz) se juntan cuatro cosas,
-   cada una con su costo:
+   Por proyecto (cada subcarpeta directa de una raíz, y cada app de adentro de
+   un monorepo) se juntan cuatro cosas, cada una con su costo:
 
      · tamaño     — el caro: recorre TODO el árbol y suma. Se parte en capas
                     (código / dependencias / git / build) porque "ocupa 4 GB"
@@ -72,13 +72,18 @@ function leerIgnorados(salida, dir) {
   return out;
 }
 
-/** Lo que ignora el repo de `dir`. Vacío si `dir` no es la raíz de un repo. */
-function ignoradosDe(dir) {
-  if (!fs.existsSync(path.join(dir, '.git'))) return new Set();
+/**
+ * Lo que ignora el repo de `dir`. Vacío si `dir` no es la raíz de un repo,
+ * salvo que se diga cuál es: la app de un monorepo usa el git de más arriba.
+ */
+function ignoradosDe(dir, repo = dir) {
+  if (!fs.existsSync(path.join(repo, '.git'))) return new Set();
   try {
-    const salida = execFileSync('git', ['-C', dir, 'status', '--porcelain=v1', '--ignored', '-z'],
+    // Con -z las rutas salen SIEMPRE desde la raíz del repo, no desde `dir`.
+    // --no-optional-locks: mirar no puede trabar un commit que esté en curso.
+    const salida = execFileSync('git', ['--no-optional-locks', '-C', dir, 'status', '--porcelain=v1', '--ignored', '-z', '--', '.'],
       { timeout: 20000, windowsHide: true, maxBuffer: 16 * 1024 * 1024, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-    return leerIgnorados(salida, dir);
+    return leerIgnorados(salida, repo);
   } catch { return new Set(); }   // sin git instalado o repo roto: todo sigue como código
 }
 
@@ -87,17 +92,20 @@ function ignoradosDe(dir) {
  * el stat asíncrono pasa por el threadpool y termina siendo más lento que
  * el bloqueante; quien lo llame desde Electron lo mete en un worker.
  * `ignorados` (rutas absolutas) manda a "local" lo que sería código.
+ * `saltar` (rutas absolutas) no se cuenta: son las apps de un monorepo, que
+ * figuran aparte y si no se sumarían dos veces.
  */
-function medir(dir, capa = 'codigo', acc = { codigo: 0, deps: 0, git: 0, build: 0, local: 0, archivos: 0 }, ignorados = null) {
+function medir(dir, capa = 'codigo', acc = { codigo: 0, deps: 0, git: 0, build: 0, local: 0, archivos: 0 }, ignorados = null, saltar = null) {
   let ents;
   try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return acc; }
   for (const e of ents) {
     if (e.isSymbolicLink()) continue;            // un enlace se cuenta donde vive el destino
     const p = path.join(dir, e.name);
+    if (saltar?.has(p)) continue;
     const local = capa === 'codigo' && !!ignorados?.has(p);
     if (e.isDirectory()) {
       // El nombre manda: un node_modules ignorado sigue siendo dependencia.
-      medir(p, capa === 'codigo' ? (capaDe(e.name) || (local ? 'local' : 'codigo')) : capa, acc, ignorados);
+      medir(p, capa === 'codigo' ? (capaDe(e.name) || (local ? 'local' : 'codigo')) : capa, acc, ignorados, saltar);
     } else if (e.isFile()) {
       try { acc[local ? 'local' : capa] += fs.statSync(p).size; acc.archivos++; } catch { /* borrado a mitad de camino */ }
     }
@@ -105,8 +113,8 @@ function medir(dir, capa = 'codigo', acc = { codigo: 0, deps: 0, git: 0, build: 
   return acc;
 }
 
-function medirProyecto(dir, { ignorados = ignoradosDe(dir) } = {}) {
-  const t = medir(dir, 'codigo', undefined, ignorados);
+function medirProyecto(dir, { repo = dir, ignorados = ignoradosDe(dir, repo), saltar = [] } = {}) {
+  const t = medir(dir, 'codigo', undefined, ignorados, new Set(saltar));
   return { ...t, total: t.codigo + t.deps + t.git + t.build + t.local };
 }
 
@@ -120,7 +128,43 @@ function idDe(ruta) {
   return `${disco}-${slug}`;
 }
 
-/** Las subcarpetas directas de cada raíz. Archivos sueltos no son proyectos. */
+/** Un `git worktree`: su .git es un archivo que apunta al repo de verdad. Es
+    una copia para probar algo, y sus apps repetirían las del original. */
+function esCopiaDeTrabajo(dir) {
+  try { return fs.statSync(path.join(dir, '.git')).isFile(); } catch { return false; }
+}
+
+/**
+ * Las apps que viven ADENTRO de un monorepo (Rad: BlackCode, Krums, Idiolect).
+ * Cada una tiene su versión y su instalador, así que para Atlas es un proyecto
+ * más; el monorepo entero no se instala, y mirándolo solo a él ninguna de sus
+ * apps aparecía nunca como vieja. Cuentan las carpetas de `workspaces` que se
+ * empaquetan (tienen `build`): una librería sigue siendo parte del monorepo.
+ */
+async function appsDeMonorepo(dir) {
+  if (esCopiaDeTrabajo(dir)) return [];
+  let pkg;
+  try { pkg = JSON.parse(await fsp.readFile(path.join(dir, 'package.json'), 'utf8')); } catch { return []; }
+  const patrones = Array.isArray(pkg.workspaces) ? pkg.workspaces : (pkg.workspaces?.packages || []);
+  const out = new Set();
+  for (const patron of patrones) {
+    const limpio = String(patron).replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/$/, '');
+    let rutas = [];
+    if (limpio.endsWith('/*')) {
+      const madre = path.join(dir, limpio.slice(0, -2));
+      try {
+        rutas = (await fsp.readdir(madre, { withFileTypes: true })).filter((e) => e.isDirectory()).map((e) => path.join(madre, e.name));
+      } catch { /* el patrón no tiene carpeta */ }
+    } else if (!limpio.includes('*')) rutas = [path.join(dir, limpio)];
+    for (const r of rutas) if ((await leerPackage(r))?.builder) out.add(r);
+  }
+  return [...out];
+}
+
+/**
+ * Las subcarpetas directas de cada raíz, más las apps de los monorepos.
+ * Archivos sueltos no son proyectos.
+ */
 async function listarProyectos(raices, { excluir = [] } = {}) {
   const fuera = new Set(excluir.map((s) => s.toLowerCase()));
   const out = [];
@@ -130,9 +174,21 @@ async function listarProyectos(raices, { excluir = [] } = {}) {
     for (const e of ents) {
       if (!e.isDirectory() || fuera.has(e.name.toLowerCase())) continue;
       const ruta = path.join(raiz, e.name);
-      out.push({ id: idDe(ruta), nombre: e.name, ruta, raiz, disco: raiz.slice(0, 1).toUpperCase() });
+      const base = { id: idDe(ruta), nombre: e.name, ruta, raiz, disco: raiz.slice(0, 1).toUpperCase() };
+      const apps = (await appsDeMonorepo(ruta)).filter((r) => !fuera.has(path.basename(r).toLowerCase()));
+      if (apps.length) base.apps = apps;
+      out.push(base);
+      for (const r of apps) {
+        // Los dos guiones no los puede dar idDe: no choca con otra carpeta.
+        out.push({ ...base, id: `${base.id}--${idDe(r).slice(2)}`, nombre: path.basename(r), ruta: r, apps: undefined, monorepo: ruta });
+      }
     }
   }
+  /* Dos con el mismo nombre (una copia del monorepo, una carpeta suelta que se
+     llama igual) no se distinguen en el mapa: la de adentro dice de dónde es. */
+  const veces = new Map();
+  for (const p of out) veces.set(p.nombre.toLowerCase(), (veces.get(p.nombre.toLowerCase()) || 0) + 1);
+  for (const p of out) if (p.monorepo && veces.get(p.nombre.toLowerCase()) > 1) p.nombre = `${path.basename(p.monorepo)}/${p.nombre}`;
   return out;
 }
 
@@ -176,7 +232,7 @@ function run(cmd, args, { cwd, timeout = 8000 } = {}) {
   });
 }
 
-const git = (dir, args) => run('git', ['-C', dir, ...args]).then((b) => b.toString('utf8'));
+const git = (dir, args) => run('git', ['--no-optional-locks', '-C', dir, ...args]).then((b) => b.toString('utf8'));
 
 /** "git@github.com:kiddshady/Apex.git" o "https://github.com/kiddshady/Apex" → "kiddshady/Apex" */
 function remotoCorto(url) {
@@ -184,12 +240,13 @@ function remotoCorto(url) {
   return m ? m[1] : (String(url || '').trim() || null);
 }
 
-async function leerGit(dir) {
-  if (!fs.existsSync(path.join(dir, '.git'))) return null;
+/** Con `repo` (la app de un monorepo) cuenta solo lo que tocó la carpeta `dir`. */
+async function leerGit(dir, repo = dir) {
+  if (!fs.existsSync(path.join(repo, '.git'))) return null;
   try {
     const [log, status] = await Promise.all([
-      git(dir, ['log', '-1', '--format=%H%x1f%ct%x1f%s']),
-      git(dir, ['status', '--porcelain=v1', '-b']),
+      git(dir, ['log', '-1', '--format=%H%x1f%ct%x1f%s', '--', '.']),
+      git(dir, ['status', '--porcelain=v1', '-b', '--', '.']),
     ]);
     const [hash, ct, msg] = log.trim().split('\x1f');
     const lineas = status.split('\n').filter(Boolean);
@@ -197,7 +254,7 @@ async function leerGit(dir) {
     const rama = (cab.match(/^## ([^.\s]+)/) || [])[1] || null;
     let remoto = null;
     try {
-      const cfg = await fsp.readFile(path.join(dir, '.git', 'config'), 'utf8');
+      const cfg = await fsp.readFile(path.join(repo, '.git', 'config'), 'utf8');
       remoto = remotoCorto((cfg.match(/\[remote "origin"\][^[]*?url\s*=\s*(.+)/) || [])[1]);
     } catch { /* sin remoto */ }
     return {
@@ -215,7 +272,7 @@ async function leerGit(dir) {
 /** Cuántos commits hubo después de un instante (para "N commits sin instalar"). */
 async function commitsDesde(dir, ts) {
   try {
-    const out = await git(dir, ['rev-list', '--count', `--since=${Math.floor(ts / 1000)}`, 'HEAD']);
+    const out = await git(dir, ['rev-list', '--count', `--since=${Math.floor(ts / 1000)}`, 'HEAD', '--', '.']);
     return Number(out.trim()) || 0;
   } catch { return 0; }
 }
@@ -340,9 +397,13 @@ function veredicto(p) {
 /** Todo lo barato de un proyecto: package, tipo, git, instalada y veredicto. Sin tamaño. */
 async function describir(base, instaladas) {
   const pkg = await leerPackage(base.ruta);
+  // En un monorepo Electron está declarado una sola vez, arriba.
+  if (pkg && base.monorepo) pkg.electron ||= (await leerPackage(base.monorepo))?.electron || null;
   const p = { ...base, pkg, tipo: await tipoDe(base.ruta, pkg) };
-  p.git = await leerGit(base.ruta);
-  p.instalada = await leerInstalada(p, instaladas);
+  // El monorepo no se instala: se instalan sus apps, que figuran aparte.
+  if (base.apps?.length) p.tipo = 'node';
+  p.git = await leerGit(base.ruta, base.monorepo);
+  p.instalada = base.apps?.length ? null : await leerInstalada(p, instaladas);
   const v = veredicto(p);
   p.estado = v.estado;
   p.motivo = v.motivo || null;
@@ -367,7 +428,7 @@ async function enLotes(items, n, fn) {
 }
 
 module.exports = {
-  CAPAS, medir, medirProyecto, leerIgnorados, ignoradosDe, idDe, listarProyectos, leerPackage, tipoDe,
+  CAPAS, medir, medirProyecto, leerIgnorados, ignoradosDe, idDe, appsDeMonorepo, listarProyectos, leerPackage, tipoDe,
   leerGit, commitsDesde, remotoCorto, leerInstaladas, parsearReg, emparejarInstalada,
   compararVersion, leerInstalada, veredicto, describir, enLotes,
 };

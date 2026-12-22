@@ -100,7 +100,7 @@ function escanear(raices, { excluir = [], hilos = Math.max(2, Math.min(4, os.cpu
     const medir = Promise.all(base.map(async (b) => {
       if (cancelado) return;
       try {
-        const { tam, error } = await pool.medir({ id: b.id, ruta: b.ruta });
+        const { tam, error } = await pool.medir({ id: b.id, ruta: b.ruta, repo: b.monorepo, saltar: b.apps });
         if (cancelado) return;
         const p = porId.get(b.id);
         if (p) p.tam = tam;

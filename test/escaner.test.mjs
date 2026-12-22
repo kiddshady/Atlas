@@ -196,6 +196,28 @@ console.log('\n5. Las apps de adentro de un monorepo');
   fs.rmSync(R2, { recursive: true, force: true });
 }
 
+console.log('\n6. La misma carpeta en dos raíces, y un hilo que se cae');
+{
+  const A = path.join(RAIZ, 'raiz-a'); const B = path.join(RAIZ, 'raiz-b');
+  for (const r of [A, B]) fs.mkdirSync(path.join(r, 'Gemela'), { recursive: true });
+  const l = await E.listarProyectos([A, B, A + path.sep]);
+  ok('las dos figuran, y la raíz repetida no las duplica', l.length === 2, l.map((p) => p.ruta).join());
+  ok('con ids distintos', new Set(l.map((p) => p.id)).size === 2, l.map((p) => p.id).join());
+  ok('la primera conserva el suyo', l[0].id === E.idDe(l[0].ruta));
+
+  const { crearPool } = require('../src/escaneo.cjs');
+  const fragil = path.join(RAIZ, 'fragil.cjs');
+  fs.writeFileSync(fragil, "const { parentPort } = require('worker_threads'); parentPort.on('message', (t) => { if (t.caer === 'exit') process.exit(3); if (t.caer) throw new Error('se cayó'); parentPort.postMessage({ id: t.id }); });");
+  const pool = crearPool(1, fragil);
+  const conTope = (p) => Promise.race([p.then((v) => v, (e) => ({ error: e.message })), new Promise((r) => setTimeout(() => r('COLGADO'), 4000))]);
+  const r1 = conTope(pool.medir({ id: 1, caer: true })); const r2 = conTope(pool.medir({ id: 2 }));
+  ok('la tarea del hilo caído falla', /se cayó/.test((await r1).error || ''), JSON.stringify(await r1));
+  ok('y la siguiente se mide igual', (await r2).id === 2, JSON.stringify(await r2));
+  const r3 = conTope(pool.medir({ id: 3, caer: 'exit' })); const r4 = conTope(pool.medir({ id: 4 }));
+  ok('lo mismo si el hilo se va sin decir nada', !!(await r3).error && (await r4).id === 4, JSON.stringify([await r3, await r4]));
+  await pool.cerrar();
+}
+
 fs.rmSync(RAIZ, { recursive: true, force: true });
 console.log(`\n═══ ${pass} ok · ${fail} fallas ═══`);
 process.exit(fail ? 1 : 0);

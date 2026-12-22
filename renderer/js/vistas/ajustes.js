@@ -95,7 +95,7 @@ export function viewAjustes() {
       Toast.show({ title: 'Ya está', text: ruta, icon: 'info' });
       return;
     }
-    await attempt(() => guardarAjustes({ raices: [...actuales, ruta] }));
+    if (!await attempt(() => guardarAjustes({ raices: [...actuales, ruta] }), { errorTitle: 'No se pudo agregar la raíz' })) return;
     raices.insertAdjacentHTML('beforeend', filaRaiz(ruta));
     Icons.mount(raices);
     raices.lastElementChild.classList.add('op-in-rise');
@@ -112,7 +112,7 @@ export function viewAjustes() {
       confirmLabel: 'Quitar',
     });
     if (!ok) return;
-    await attempt(() => guardarAjustes({ raices: (S.settings.raices || []).filter((r) => r !== ruta) }));
+    if (!await attempt(() => guardarAjustes({ raices: (S.settings.raices || []).filter((r) => r !== ruta) }), { errorTitle: 'No se pudo quitar la raíz' })) return;
     exit(btn.closest('.op-listitem'));
   });
 
@@ -123,7 +123,7 @@ export function viewAjustes() {
   excluir.addEventListener('blur', async () => {
     const lista = excluir.value.split(',').map((s) => s.trim()).filter(Boolean);
     if (lista.join('|') === (S.settings.excluir || []).join('|')) return;
-    await attempt(() => guardarAjustes({ excluir: lista }));
+    if (!await attempt(() => guardarAjustes({ excluir: lista }), { errorTitle: 'No se pudieron guardar las exclusiones' })) return;
     Toast.show({ title: 'Exclusiones guardadas', text: lista.join(', ') || 'ninguna', icon: 'check' });
   });
 }

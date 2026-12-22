@@ -27,30 +27,47 @@ const E = require('./escaner.cjs');
 const WORKER = path.join(__dirname, 'medidor-worker.cjs');
 
 /** Un pool de hilos que mide de a un proyecto por hilo. */
-function crearPool(n) {
+function crearPool(n, worker = WORKER) {
   const libres = [];
-  const todos = [];
+  const vivos = new Set();
   const cola = [];
   let cerrado = false;
 
-  for (let i = 0; i < n; i++) {
-    const w = new Worker(WORKER);
-    todos.push(w);
+  const nacer = () => {
+    const w = new Worker(worker);
+    // Muerto en reposo no hay nadie escuchando, y un 'error' suelto tira la app.
+    w.on('error', () => {});
+    w.once('exit', () => {
+      vivos.delete(w);
+      const i = libres.indexOf(w);
+      if (i >= 0) libres.splice(i, 1);
+    });
+    vivos.add(w);
     libres.push(w);
-  }
+  };
+  const reponer = () => { if (!cerrado) { nacer(); despachar(); } };
 
   function despachar() {
+    // Si se fueron cayendo en reposo y no queda ninguno, la cola no puede esperar a nadie.
+    if (cola.length && !vivos.size && !cerrado) nacer();
     while (libres.length && cola.length) {
       const w = libres.pop();
       const { tarea, resolve, reject } = cola.shift();
       const onMsg = (m) => { limpiar(); libres.push(w); resolve(m); despachar(); };
-      const onErr = (err) => { limpiar(); libres.push(w); reject(err); despachar(); };
-      const limpiar = () => { w.off('message', onMsg); w.off('error', onErr); };
+      /* Un hilo que tira un error (o se queda sin memoria) está MUERTO. Devuelto a
+         los libres, la tarea siguiente le hablaba a nadie y el escaneo no
+         terminaba más. La tarea falla y en su lugar nace otro. */
+      const caer = (err) => { limpiar(); reject(err); reponer(); };
+      const onExit = (c) => caer(new Error(`el hilo que medía se cortó (${c})`));
+      const limpiar = () => { w.off('message', onMsg); w.off('error', caer); w.off('exit', onExit); };
       w.on('message', onMsg);
-      w.on('error', onErr);
+      w.on('error', caer);
+      w.on('exit', onExit);
       w.postMessage(tarea);
     }
   }
+
+  for (let i = 0; i < n; i++) nacer();
 
   return {
     medir: (tarea) => new Promise((resolve, reject) => {
@@ -61,7 +78,7 @@ function crearPool(n) {
     cerrar: async () => {
       cerrado = true;
       cola.splice(0).forEach((t) => t.reject(new Error('escaneo cancelado')));
-      await Promise.all(todos.map((w) => w.terminate()));
+      await Promise.all([...vivos].map((w) => w.terminate()));
     },
   };
 }

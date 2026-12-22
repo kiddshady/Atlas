@@ -168,13 +168,29 @@ async function appsDeMonorepo(dir) {
 async function listarProyectos(raices, { excluir = [] } = {}) {
   const fuera = new Set(excluir.map((s) => s.toLowerCase()));
   const out = [];
+  /* El id sale del disco y el nombre: la misma carpeta en dos raíces (S:\tools\X
+     y S:\projects\X) daba el mismo, y una tapaba a la otra. La primera conserva
+     el suyo; las que siguen suman el nombre de su raíz. Una ruta que ya salió
+     (la misma raíz escrita dos veces) no se repite. */
+  const rutas = new Set();
+  const ids = new Set();
+  const idLibre = (ruta, raiz) => {
+    let id = idDe(ruta);
+    if (ids.has(id)) id = `${id}-en-${idDe(raiz).slice(2)}`;
+    for (let n = 2, base = id; ids.has(id); n++) id = `${base}-${n}`;
+    ids.add(id);
+    return id;
+  };
   for (const raiz of raices) {
     let ents;
     try { ents = await fsp.readdir(raiz, { withFileTypes: true }); } catch { continue; }
     for (const e of ents) {
       if (!e.isDirectory() || fuera.has(e.name.toLowerCase())) continue;
       const ruta = path.join(raiz, e.name);
-      const base = { id: idDe(ruta), nombre: e.name, ruta, raiz, disco: raiz.slice(0, 1).toUpperCase() };
+      const clave = path.resolve(ruta).toLowerCase();
+      if (rutas.has(clave)) continue;
+      rutas.add(clave);
+      const base = { id: idLibre(ruta, raiz), nombre: e.name, ruta, raiz, disco: raiz.slice(0, 1).toUpperCase() };
       const apps = (await appsDeMonorepo(ruta)).filter((r) => !fuera.has(path.basename(r).toLowerCase()));
       if (apps.length) base.apps = apps;
       out.push(base);

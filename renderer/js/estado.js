@@ -131,12 +131,22 @@ export async function escanear() {
   S.escaneando = true;
   S.progreso = { hechos: 0, total: S.proyectos.size };
   avisar('inicio');
-  await api.atlas.escanear();
+  try {
+    await api.atlas.escanear();
+  } catch (err) {
+    // No arrancó: sin soltar esto, el botón quedaba en «Cancelar» para siempre.
+    S.escaneando = false;
+    avisar('fin', { cancelado: true, proyectos: [] });
+    throw err;
+  }
   return true;
 }
 
 export async function cancelarEscaneo() {
-  await api.atlas.cancelar();
-  S.escaneando = false;
-  avisar('fin', { cancelado: true, proyectos: [] });
+  try {
+    await api.atlas.cancelar();
+  } finally {
+    S.escaneando = false;
+    avisar('fin', { cancelado: true, proyectos: [] });
+  }
 }

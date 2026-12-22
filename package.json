@@ -11,6 +11,7 @@
     "dev": "electron . --dev",
     "test": "node test/tokens.test.mjs && node test/store.test.mjs && node test/format.test.mjs && node test/treemap.test.mjs && node test/escaner.test.mjs && node test/actualizador.test.mjs",
     "smoke": "electron test/renderer.test.cjs",
+    "arranque": "electron test/arranque.cjs",
     "capturas": "electron test/captura.cjs",
     "icons": "node tools/icons.mjs",
     "build": "electron-builder --win --publish never",

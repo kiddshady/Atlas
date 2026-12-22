@@ -201,6 +201,20 @@ async function tellAsides() {
 
 /* ══ Arranque ════════════════════════════════════════════════════════════════ */
 
+/* El splash se va recién cuando ya hay algo pintado debajo. El doble rAF
+   garantiza que el navegador aplicó los estilos de la vista antes del fade.
+   Lo llaman las DOS salidas del arranque: es opaco y va por encima de todo, y
+   con el error pintado abajo la app parecía colgada en el logo. */
+function quitarSplash() {
+  raf2(() => {
+    const splash = document.getElementById('boot-splash');
+    if (!splash) return;
+    splash.style.opacity = '0';
+    splash.addEventListener('transitionend', () => splash.remove(), { once: true });
+    setTimeout(() => splash.remove(), 600);
+  });
+}
+
 async function boot() {
   Icons.mount(document);
   Tooltip.init();
@@ -215,6 +229,7 @@ async function boot() {
   } catch (err) {
     paint(empty({ icon: 'alert', title: 'No se pudo iniciar', text: err.message }));
     console.error(err);
+    quitarSplash();
     return;
   }
 
@@ -241,13 +256,7 @@ async function boot() {
   Router.go('mapa');
   tellAsides();
 
-  raf2(() => {
-    const splash = document.getElementById('boot-splash');
-    if (!splash) return;
-    splash.style.opacity = '0';
-    splash.addEventListener('transitionend', () => splash.remove(), { once: true });
-    setTimeout(() => splash.remove(), 600);
-  });
+  quitarSplash();
 
   // El escaneo de arranque sale DESPUÉS de que haya algo pintado: la app
   // muestra el mapa anterior al instante y lo corrige a medida que mide.
